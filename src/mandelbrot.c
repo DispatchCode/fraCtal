@@ -152,7 +152,7 @@ void fractal_config_defaults(fractal_config *config)
     config->adaptive_iterations = 1;
     config->adaptive_resolution = 1;
     config->backend = FRACTAL_BACKEND_CPU;
-    config->color_mode = FRACTAL_COLOR_ITERATION_GRADIENT;
+    config->color_mode = FRACTAL_COLOR_AXIS_GRADIENT;
     config->kind = FRACTAL_MANDELBROT;
     config->escape_radius = 4.0;
     config->red_a = 0.0;
