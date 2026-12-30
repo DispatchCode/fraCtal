@@ -6,7 +6,14 @@
 #include <string.h>
 
 #define ROW_HEIGHT 26.0f
-#define NOTE_LINE_HEIGHT 17.0f
+#define NOTE_HEIGHT 17.0f
+#define STATUS_HEIGHT 22.0f
+#define HELP_MARK_WIDTH 18.0f
+#define HELP_WIDTH 300.0f
+#define HELP_PADDING 12.0f
+
+/* Help text pointed by the mouse in the current frame, or NULL. */
+static const char *hovered_help;
 
 static const struct nk_color COLOR_TEXT = {229, 234, 243, 255};
 static const struct nk_color COLOR_NOTE = {146, 160, 182, 255};
@@ -14,6 +21,8 @@ static const struct nk_color COLOR_SURFACE = {28, 36, 49, 255};
 static const struct nk_color COLOR_BUTTON = {39, 50, 68, 255};
 static const struct nk_color COLOR_BUTTON_HOVER = {52, 68, 91, 255};
 static const struct nk_color COLOR_ACCENT = {58, 112, 196, 255};
+static const struct nk_color COLOR_SUCCESS = {112, 214, 140, 255};
+static const struct nk_color COLOR_ERROR = {255, 128, 118, 255};
 static const struct nk_color COLOR_ACCENT_HOVER = {78, 134, 220, 255};
 
 void widget_apply_style(struct nk_context *ctx)
@@ -52,13 +61,119 @@ void widget_apply_style(struct nk_context *ctx)
     style->button.border = 0.0f;
 }
 
-void widget_note(struct nk_context *ctx, const char *text, int lines)
+void widget_row(struct nk_context *ctx, int field_count)
 {
-    nk_layout_row_dynamic(ctx, NOTE_LINE_HEIGHT * (float)lines, 1);
-    if (lines == 1)
-        nk_label_colored(ctx, text, NK_TEXT_LEFT, COLOR_NOTE);
-    else
-        nk_label_colored_wrap(ctx, text, COLOR_NOTE);
+    nk_layout_row_template_begin(ctx, ROW_HEIGHT);
+    for (int i = 0; i < field_count; ++i)
+        nk_layout_row_template_push_dynamic(ctx);
+    nk_layout_row_template_push_static(ctx, HELP_MARK_WIDTH);
+    nk_layout_row_template_end(ctx);
+}
+
+void widget_labeled_row(struct nk_context *ctx, float label_width, int field_count)
+{
+    nk_layout_row_template_begin(ctx, ROW_HEIGHT);
+    for (int i = 0; i < field_count; ++i) {
+        nk_layout_row_template_push_static(ctx, label_width);
+        nk_layout_row_template_push_dynamic(ctx);
+    }
+    nk_layout_row_template_push_static(ctx, HELP_MARK_WIDTH);
+    nk_layout_row_template_end(ctx);
+}
+
+void widget_help(struct nk_context *ctx, const char *text)
+{
+    struct nk_rect bounds;
+    enum nk_widget_layout_states state = nk_widget(&bounds, ctx);
+    if (state == NK_WIDGET_INVALID)
+        return;
+
+    /* Nuklear reports a widget as valid only when the mouse can reach it. */
+    bool hovered = state == NK_WIDGET_VALID;
+    if (hovered)
+        hovered_help = text;
+
+    struct nk_command_buffer *canvas = nk_window_get_canvas(ctx);
+    struct nk_rect mark = nk_rect(bounds.x, bounds.y + (bounds.h - HELP_MARK_WIDTH) / 2.0f,
+                                  HELP_MARK_WIDTH, HELP_MARK_WIDTH);
+    struct nk_color background = hovered ? COLOR_ACCENT : COLOR_BUTTON;
+    const struct nk_user_font *font = ctx->style.font;
+    float text_width = font->width(font->userdata, font->height, "?", 1);
+    nk_fill_circle(canvas, mark, background);
+    nk_draw_text(canvas,
+                 nk_rect(mark.x + (mark.w - text_width) / 2.0f,
+                         mark.y + (mark.h - font->height) / 2.0f, text_width, font->height),
+                 "?", 1, font, background, hovered ? COLOR_TEXT : COLOR_NOTE);
+}
+
+/* Generous estimate: wrapping leaves some lines shorter than the box. */
+static float help_height(const struct nk_context *ctx, const char *text)
+{
+    const struct nk_user_font *font = ctx->style.font;
+    float text_width = font->width(font->userdata, font->height, text, nk_strlen(text));
+    float lines = ceilf(text_width / (0.85f * (HELP_WIDTH - 2.0f * HELP_PADDING)));
+    return lines * (font->height + 2.0f);
+}
+
+void widget_draw_help(struct nk_context *ctx, float x, float window_height)
+{
+    const char *text = hovered_help;
+    hovered_help = NULL;
+    if (text == NULL)
+        return;
+
+    float text_height = help_height(ctx, text);
+    float height = text_height + 2.0f * HELP_PADDING;
+    float y = ctx->input.mouse.pos.y - height / 2.0f;
+    y = NK_CLAMP(0.0f, y, window_height - height);
+
+    nk_style_push_vec2(ctx, &ctx->style.window.padding, nk_vec2(HELP_PADDING, HELP_PADDING - 4.0f));
+    const nk_flags flags = NK_WINDOW_BORDER | NK_WINDOW_NO_SCROLLBAR | NK_WINDOW_NO_INPUT;
+    struct nk_rect bounds = nk_rect(x, y, HELP_WIDTH, height);
+    if (nk_begin(ctx, "help", bounds, flags)) {
+        nk_window_set_bounds(ctx, "help", bounds);
+        nk_layout_row_dynamic(ctx, text_height, 1);
+        nk_label_wrap(ctx, text);
+    }
+    nk_end(ctx);
+    nk_style_pop_vec2(ctx);
+}
+
+void widget_note(struct nk_context *ctx, const char *text)
+{
+    nk_layout_row_dynamic(ctx, NOTE_HEIGHT, 1);
+    nk_label_colored(ctx, text, NK_TEXT_LEFT, COLOR_NOTE);
+}
+
+void widget_result(struct nk_context *ctx, const char *text, bool success)
+{
+    nk_layout_row_dynamic(ctx, STATUS_HEIGHT, 1);
+    nk_label_colored(ctx, text, NK_TEXT_LEFT, success ? COLOR_SUCCESS : COLOR_ERROR);
+}
+
+void widget_activity(struct nk_context *ctx, const char *text, double seconds)
+{
+    struct nk_rect bounds;
+    nk_layout_row_dynamic(ctx, STATUS_HEIGHT, 1);
+    if (nk_widget(&bounds, ctx) == NK_WIDGET_INVALID)
+        return;
+
+    /* The bar goes back and forth, one way per second. */
+    float phase = (float)fmod(seconds, 2.0);
+    float position = phase < 1.0f ? phase : 2.0f - phase;
+    struct nk_rect bar = bounds;
+    bar.w = bounds.w * 0.3f;
+    bar.x += (bounds.w - bar.w) * position;
+
+    struct nk_command_buffer *canvas = nk_window_get_canvas(ctx);
+    const struct nk_user_font *font = ctx->style.font;
+    struct nk_rect text_bounds = nk_rect(bounds.x + 6.0f,
+                                         bounds.y + (bounds.h - font->height) / 2.0f,
+                                         bounds.w - 12.0f, font->height);
+    nk_fill_rect(canvas, bounds, 4.0f, COLOR_BUTTON);
+    nk_fill_rect(canvas, bar, 4.0f, COLOR_ACCENT);
+    nk_draw_text(canvas, text_bounds, text, nk_strlen(text), font,
+                 nk_rgba(0, 0, 0, 0), COLOR_TEXT);
 }
 
 bool widget_button(struct nk_context *ctx, const char *label, bool highlighted)
@@ -75,7 +190,6 @@ bool widget_switch(struct nk_context *ctx, const char *first, const char *second
                    int *selected)
 {
     int previous = *selected;
-    nk_layout_row_dynamic(ctx, ROW_HEIGHT, 2);
     if (widget_button(ctx, first, previous == 0))
         *selected = 0;
     if (widget_button(ctx, second, previous == 1))
@@ -91,13 +205,6 @@ bool widget_count(struct nk_context *ctx, const char *name, size_t *value,
     nk_property_int(ctx, name, minimum, &edited, maximum, step, 1.0f);
     *value = (size_t)edited;
     return edited != previous;
-}
-
-bool widget_channel(struct nk_context *ctx, const char *name, double *value)
-{
-    double previous = *value;
-    nk_property_double(ctx, name, 0.0, value, 255.0, 1.0, 1.0f);
-    return *value != previous;
 }
 
 /* Entering the field selects its text, so typing replaces the old value.
@@ -133,7 +240,6 @@ bool widget_coordinate(struct nk_context *ctx, const char *label,
                        char *text, size_t text_size, double *value)
 {
     double previous = *value;
-    nk_layout_row(ctx, NK_DYNAMIC, ROW_HEIGHT, 2, (float[]) {0.38f, 0.62f});
     nk_label(ctx, label, NK_TEXT_LEFT);
     if (text_field(ctx, text, text_size, nk_filter_ascii))
         parse_number(text, value);
@@ -152,42 +258,50 @@ static struct nk_color to_nk_color(rgb_color color)
     return nk_rgb(color.r, color.g, color.b);
 }
 
-static void color_picker_popup(struct nk_context *ctx, rgb_color *color)
+static void hex_field(struct nk_context *ctx, rgb_color *color)
 {
-    struct nk_color current = to_nk_color(*color);
-    if (!nk_combo_begin_color(ctx, current, nk_vec2(222.0f, 190.0f)))
-        return;
-    nk_layout_row_dynamic(ctx, 170.0f, 1);
-    struct nk_color picked = nk_rgb_cf(nk_color_picker(ctx, nk_color_cf(current), NK_RGB));
-    *color = (rgb_color) {picked.r, picked.g, picked.b};
-    nk_combo_end(ctx);
-}
+    /* Only one color picker can be open at a time. */
+    static char hex[7];
 
-bool widget_color(struct nk_context *ctx, const char *label,
-                  char hex[7], rgb_color *color)
-{
-    rgb_color previous = *color;
-    nk_layout_row(ctx, NK_DYNAMIC, ROW_HEIGHT, 3, (float[]) {0.38f, 0.34f, 0.28f});
-    nk_label(ctx, label, NK_TEXT_LEFT);
-    color_picker_popup(ctx, color);
-    if (!text_field(ctx, hex, 7, nk_filter_hex)) {
-        snprintf(hex, 7, "%02X%02X%02X", color->r, color->g, color->b);
+    if (!text_field(ctx, hex, sizeof(hex), nk_filter_hex)) {
+        snprintf(hex, sizeof(hex), "%02X%02X%02X", color->r, color->g, color->b);
     } else if (strlen(hex) == 6) {
         unsigned long value = strtoul(hex, NULL, 16);
         *color = (rgb_color) {
             (uint8_t)(value >> 16), (uint8_t)(value >> 8), (uint8_t)value
         };
     }
+}
+
+bool widget_color(struct nk_context *ctx, const char *label, rgb_color *color)
+{
+    rgb_color previous = *color;
+    struct nk_color current = to_nk_color(previous);
+
+    nk_label(ctx, label, NK_TEXT_LEFT);
+    if (nk_combo_begin_color(ctx, current, nk_vec2(222.0f, 222.0f))) {
+        nk_layout_row_dynamic(ctx, 170.0f, 1);
+        struct nk_colorf picked = nk_color_picker(ctx, nk_color_cf(current), NK_RGB);
+        struct nk_color rounded = nk_rgb_cf(picked);
+        *color = (rgb_color) {rounded.r, rounded.g, rounded.b};
+
+        nk_layout_row_dynamic(ctx, ROW_HEIGHT, 2);
+        nk_label(ctx, "Hex RRGGBB", NK_TEXT_LEFT);
+        hex_field(ctx, color);
+        nk_combo_end(ctx);
+    }
     return !same_color(*color, previous);
 }
 
-void widget_gradient_bar(struct nk_context *ctx, rgb_color left, rgb_color right)
+void widget_color_preview(struct nk_context *ctx, float height,
+                          rgb_color top_left, rgb_color top_right,
+                          rgb_color bottom_right, rgb_color bottom_left)
 {
     struct nk_rect bounds;
-    nk_layout_row_dynamic(ctx, 10.0f, 1);
+    nk_layout_row_dynamic(ctx, height, 1);
     if (nk_widget(&bounds, ctx) == NK_WIDGET_INVALID)
         return;
-    struct nk_color start = to_nk_color(left);
-    struct nk_color end = to_nk_color(right);
-    nk_fill_rect_multi_color(nk_window_get_canvas(ctx), bounds, start, end, end, start);
+    nk_fill_rect_multi_color(nk_window_get_canvas(ctx), bounds,
+                             to_nk_color(top_left), to_nk_color(top_right),
+                             to_nk_color(bottom_right), to_nk_color(bottom_left));
 }

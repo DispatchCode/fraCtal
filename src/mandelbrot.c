@@ -3,6 +3,7 @@
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "include/cpu_renderer.h"
 #include "include/opencl_renderer.h"
@@ -26,21 +27,12 @@ void fractal_config_defaults(fractal_config *config)
         .escape_radius_squared = 4.0,
         .adaptive_iterations = true,
         .adaptive_resolution = true,
-        .color_mode = FRACTAL_COLOR_AXIS_GRADIENT,
-        .gradient = {
-            .outer = {12, 38, 180},
-            .edge = {255, 220, 48},
-            .inside = {0, 0, 0}
-        },
-        .axis = {
-            .red_left = 0.0,
-            .red_right = 255.0,
-            .blue_top = 0.0,
-            .blue_bottom = 255.0,
-            .green_from_iteration = 32,
-            .green_intensity = 160,
-            .green_minimum = 0,
-            .fade_near_set = true
+        .colors = {
+            .mode = COLOR_BY_POSITION,
+            .speed = {.far = {12, 38, 180}, .near = {255, 220, 48}},
+            .position = {.right = {255, 0, 0}, .bottom = {0, 0, 255}, .glow = {0, 160, 0}},
+            .glow_from_iteration = 32,
+            .darken_near_set = true
         }
     };
     fractal_reset_view(config);
@@ -109,7 +101,7 @@ static const char *find_config_error(const fractal_config *config)
         return "Bottom must be smaller than top";
     if (!isfinite(config->escape_radius_squared) || config->escape_radius_squared <= 0.0)
         return "Escape radius must be positive";
-    if (config->backend == FRACTAL_BACKEND_CPU && config->thread_count == 0)
+    if (config->thread_count == 0)
         return "At least one CPU thread is needed";
     if (config->backend == FRACTAL_BACKEND_OPENCL &&
         (config->width > UINT_MAX || config->height > UINT_MAX ||
@@ -127,17 +119,35 @@ bool fractal_backend_available(fractal_backend backend,
     return true;
 }
 
-uint8_t *fractal_render(const fractal_config *config,
-                        char *error, size_t error_size)
+bool fractal_compute(const fractal_config *config, escape_map *map,
+                     atomic_bool *cancelled, char *error, size_t error_size)
 {
     const char *config_error = find_config_error(config);
     if (config_error != NULL) {
         snprintf(error, error_size, "%s", config_error);
-        return NULL;
+        return false;
     }
-    return config->backend == FRACTAL_BACKEND_OPENCL
-               ? fractal_opencl_render(config, error, error_size)
-               : fractal_cpu_render(config, error, error_size);
+
+    *map = (escape_map) {
+        .iterations = malloc(config->width * config->height * sizeof(float)),
+        .width = config->width,
+        .height = config->height,
+        .iteration_limit = fractal_effective_iterations(config)
+    };
+    if (map->iterations == NULL) {
+        snprintf(error, error_size, "Out of memory");
+        return false;
+    }
+
+    if (config->backend == FRACTAL_BACKEND_CPU) {
+        fractal_cpu_compute(config, map, cancelled);
+        return true;
+    }
+    if (fractal_opencl_compute(config, map, error, error_size))
+        return true;
+    free(map->iterations);
+    map->iterations = NULL;
+    return false;
 }
 
 const char *fractal_save_png(const char *filename, const uint8_t *rgba,

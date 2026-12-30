@@ -12,10 +12,11 @@
 #include "include/gui_widgets.h"
 #include "include/opencl_renderer.h"
 #include "include/render_task.h"
+#include "include/save_task.h"
 
 /* Longest wait for an event before drawing a new frame, in milliseconds. */
 #define IDLE_WAIT 100
-#define RENDERING_WAIT 10
+#define BUSY_WAIT 10
 
 typedef struct gui_window {
     SDL_Window *window;
@@ -92,12 +93,12 @@ static void init_app(app_state *app)
     fractal_config_defaults(&app->config);
     app->config.thread_count = (size_t)SDL_clamp(SDL_GetCPUCount(), 1, MAX_CPU_THREADS);
     snprintf(app->fields.save_path, sizeof(app->fields.save_path), "mandelbrot.png");
-    app->render_requested = true;
+    app->request = REQUEST_RENDER;
 }
 
 static void destroy_app(app_state *app)
 {
-    render_task_abandon(&app->task);
+    render_task_destroy(&app->task);
     if (app->image.texture != NULL)
         SDL_DestroyTexture(app->image.texture);
     free(app->image.rgba);
@@ -107,15 +108,14 @@ static void destroy_app(app_state *app)
 /* Sleeps until there is something to do, instead of redrawing continuously. */
 static void wait_for_activity(const app_state *app)
 {
-    if (app->render_requested && app->task.thread == NULL)
+    if (app->request != REQUEST_NONE && app->task.thread == NULL)
         return;
-    SDL_WaitEventTimeout(NULL, app->task.thread != NULL ? RENDERING_WAIT : IDLE_WAIT);
+    bool busy = app->task.thread != NULL || save_task_is_running(&app->save);
+    SDL_WaitEventTimeout(NULL, busy ? BUSY_WAIT : IDLE_WAIT);
 }
 
-/* Returns false when the user asks to quit. */
-static bool process_events(app_state *app, struct nk_context *ctx)
+static void process_events(app_state *app, struct nk_context *ctx)
 {
-    bool keep_running = true;
     SDL_Event event;
     nk_input_begin(ctx);
     while (SDL_PollEvent(&event)) {
@@ -123,14 +123,13 @@ static bool process_events(app_state *app, struct nk_context *ctx)
         preview_handle_event(app, &event);
         if (event.type == SDL_QUIT ||
             (event.type == SDL_KEYDOWN && event.key.keysym.sym == SDLK_ESCAPE))
-            keep_running = false;
+            app->quit_requested = true;
         /* Nuklear misses a click pressed and released in the same frame:
          * leave the release to the next one. */
         if (event.type == SDL_MOUSEBUTTONDOWN)
             break;
     }
     nk_input_end(ctx);
-    return keep_running;
 }
 
 static void update_cursor(const app_state *app, SDL_Cursor *hand_cursor)
@@ -162,7 +161,10 @@ int fractal_gui_run(void)
 
     app_state app = {0};
     init_app(&app);
-    while (process_events(&app, gui.ctx)) {
+    /* Closing the window never leaves an incomplete file. */
+    while (!app.quit_requested || save_task_is_running(&app.save)) {
+        process_events(&app, gui.ctx);
+        save_task_collect(&app.save);
         render_task_collect(&app, gui.renderer);
         render_task_start_if_requested(&app);
         draw_frame(&app, &gui);

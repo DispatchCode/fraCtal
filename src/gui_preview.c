@@ -35,7 +35,7 @@ static void zoom_at(app_state *app, int mouse_x, int mouse_y, double wheel_steps
     config->x_max = config->x_min + x_span * factor;
     config->y_max = fixed_y + v * y_span * factor;
     config->y_min = config->y_max - y_span * factor;
-    app->render_requested = true;
+    app->request = REQUEST_RENDER;
 }
 
 static void pan_by(app_state *app, int pixels_x, int pixels_y)
@@ -54,7 +54,7 @@ static void end_drag(app_state *app)
     if (!app->dragging_image)
         return;
     app->dragging_image = false;
-    app->render_requested = true;
+    app->request = REQUEST_RENDER;
     SDL_CaptureMouse(SDL_FALSE);
 }
 

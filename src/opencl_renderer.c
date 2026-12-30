@@ -10,12 +10,13 @@ bool fractal_opencl_available(char *description, size_t description_size)
     return false;
 }
 
-uint8_t *fractal_opencl_render(const fractal_config *config,
-                               char *error, size_t error_size)
+bool fractal_opencl_compute(const fractal_config *config, const escape_map *map,
+                            char *error, size_t error_size)
 {
     (void)config;
+    (void)map;
     snprintf(error, error_size, "Built without OpenCL support");
-    return NULL;
+    return false;
 }
 
 void fractal_opencl_shutdown(void)
@@ -26,7 +27,6 @@ void fractal_opencl_shutdown(void)
 
 #define CL_TARGET_OPENCL_VERSION 120
 #include <CL/cl.h>
-#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -35,19 +35,6 @@ void fractal_opencl_shutdown(void)
 /* The global size is a multiple of this, so that drivers can always split it
  * into efficient work groups. */
 #define WORK_SIZE_MULTIPLE 64
-
-/* Must match kernel_params in render_fractal.cl. */
-typedef struct kernel_params {
-    cl_double x_min, x_max, y_min, y_max;
-    cl_double julia_re, julia_im;
-    cl_double escape_radius_squared;
-    cl_double red_left, red_right, blue_top, blue_bottom;
-    cl_double green_from_iteration, green_intensity, green_minimum;
-    cl_uint width, height, iteration_limit;
-    cl_uint is_julia, color_by_position, fade_near_set;
-    cl_uchar4 outer, edge, inside;
-    cl_uint padding;
-} kernel_params;
 
 typedef struct opencl_device {
     cl_device_id id;
@@ -64,7 +51,6 @@ typedef struct opencl_state {
 
 /* Created by the first render and reused by the following ones. */
 static opencl_state shared_state;
-static pthread_mutex_t shared_state_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* Returns a string to be released with free(), or NULL. */
 static char *read_device_string(cl_device_id device, cl_device_info property)
@@ -214,107 +200,93 @@ static cl_int create_state(opencl_state *state)
     return status;
 }
 
-static cl_uchar4 pack_color(rgb_color color)
+/* Passes every value on its own: the layout of a struct could differ between
+ * the C compiler and the OpenCL one. */
+static cl_int set_arguments(cl_kernel kernel, cl_mem buffer,
+                            const fractal_config *config, const escape_map *map)
 {
-    return (cl_uchar4) {{color.r, color.g, color.b, 255}};
-}
+    const cl_double x_min = config->x_min, x_max = config->x_max;
+    const cl_double y_min = config->y_min, y_max = config->y_max;
+    const cl_double julia_re = config->julia_re, julia_im = config->julia_im;
+    const cl_double escape_radius_squared = config->escape_radius_squared;
+    const cl_uint width = (cl_uint)map->width;
+    const cl_uint height = (cl_uint)map->height;
+    const cl_uint iteration_limit = (cl_uint)map->iteration_limit;
+    const cl_uint is_julia = config->kind == FRACTAL_JULIA;
 
-static kernel_params make_params(const fractal_config *config)
-{
-    return (kernel_params) {
-        .x_min = config->x_min,
-        .x_max = config->x_max,
-        .y_min = config->y_min,
-        .y_max = config->y_max,
-        .julia_re = config->julia_re,
-        .julia_im = config->julia_im,
-        .escape_radius_squared = config->escape_radius_squared,
-        .red_left = config->axis.red_left,
-        .red_right = config->axis.red_right,
-        .blue_top = config->axis.blue_top,
-        .blue_bottom = config->axis.blue_bottom,
-        .green_from_iteration = (cl_double)config->axis.green_from_iteration,
-        .green_intensity = (cl_double)config->axis.green_intensity,
-        .green_minimum = (cl_double)config->axis.green_minimum,
-        .width = (cl_uint)config->width,
-        .height = (cl_uint)config->height,
-        .iteration_limit = (cl_uint)fractal_effective_iterations(config),
-        .is_julia = config->kind == FRACTAL_JULIA,
-        .color_by_position = config->color_mode == FRACTAL_COLOR_AXIS_GRADIENT,
-        .fade_near_set = config->axis.fade_near_set,
-        .outer = pack_color(config->gradient.outer),
-        .edge = pack_color(config->gradient.edge),
-        .inside = pack_color(config->gradient.inside)
+    const struct {
+        size_t size;
+        const void *value;
+    } arguments[] = {
+        {sizeof(buffer), &buffer},
+        {sizeof(x_min), &x_min}, {sizeof(x_max), &x_max},
+        {sizeof(y_min), &y_min}, {sizeof(y_max), &y_max},
+        {sizeof(julia_re), &julia_re}, {sizeof(julia_im), &julia_im},
+        {sizeof(escape_radius_squared), &escape_radius_squared},
+        {sizeof(width), &width}, {sizeof(height), &height},
+        {sizeof(iteration_limit), &iteration_limit},
+        {sizeof(is_julia), &is_julia}
     };
+
+    cl_int status = CL_SUCCESS;
+    for (cl_uint i = 0; i < sizeof(arguments) / sizeof(arguments[0]); ++i) {
+        if (status == CL_SUCCESS)
+            status = clSetKernelArg(kernel, i, arguments[i].size, arguments[i].value);
+    }
+    return status;
 }
 
-static cl_int run_kernel(const opencl_state *state, const kernel_params *params,
-                         cl_mem buffer, uint8_t *rgba)
+static cl_int run_kernel(const opencl_state *state, cl_mem buffer, const escape_map *map)
 {
-    size_t pixel_count = (size_t)params->width * params->height;
-    size_t global_size = (pixel_count + WORK_SIZE_MULTIPLE - 1) /
+    size_t point_count = map->width * map->height;
+    size_t global_size = (point_count + WORK_SIZE_MULTIPLE - 1) /
                          WORK_SIZE_MULTIPLE * WORK_SIZE_MULTIPLE;
 
-    cl_int status = clSetKernelArg(state->kernel, 0, sizeof(buffer), &buffer);
-    if (status == CL_SUCCESS)
-        status = clSetKernelArg(state->kernel, 1, sizeof(*params), params);
-    if (status == CL_SUCCESS)
-        status = clEnqueueNDRangeKernel(state->queue, state->kernel, 1, NULL,
-                                        &global_size, NULL, 0, NULL, NULL);
+    cl_int status = clEnqueueNDRangeKernel(state->queue, state->kernel, 1, NULL,
+                                           &global_size, NULL, 0, NULL, NULL);
     /* The blocking read also waits for the kernel to finish. */
     if (status == CL_SUCCESS)
-        status = clEnqueueReadBuffer(state->queue, buffer, CL_TRUE, 0, pixel_count * 4,
-                                     rgba, 0, NULL, NULL);
+        status = clEnqueueReadBuffer(state->queue, buffer, CL_TRUE, 0,
+                                     point_count * sizeof(cl_float), map->iterations,
+                                     0, NULL, NULL);
     return status;
 }
 
-static cl_int render_image(const opencl_state *state, const fractal_config *config,
-                           uint8_t *rgba)
+/* Writes which step failed, and returns true if it did not. */
+static bool check(cl_int status, const char *step, char *error, size_t error_size)
 {
+    if (status != CL_SUCCESS)
+        snprintf(error, error_size, "OpenCL %s, error %d", step, status);
+    return status == CL_SUCCESS;
+}
+
+bool fractal_opencl_compute(const fractal_config *config, const escape_map *map,
+                            char *error, size_t error_size)
+{
+    opencl_state *state = &shared_state;
+    if (state->kernel == NULL &&
+        !check(create_state(state), "setup", error, error_size)) {
+        release_state(state);
+        return false;
+    }
+
     cl_int status = CL_SUCCESS;
     cl_mem buffer = clCreateBuffer(state->context, CL_MEM_WRITE_ONLY,
-                                   config->width * config->height * 4, NULL, &status);
-    if (status != CL_SUCCESS)
-        return status;
-    kernel_params params = make_params(config);
-    status = run_kernel(state, &params, buffer, rgba);
+                                   map->width * map->height * sizeof(cl_float),
+                                   NULL, &status);
+    if (!check(status, "memory", error, error_size))
+        return false;
+
+    bool success = check(set_arguments(state->kernel, buffer, config, map),
+                         "arguments", error, error_size) &&
+                   check(run_kernel(state, buffer, map), "execution", error, error_size);
     clReleaseMemObject(buffer);
-    return status;
-}
-
-uint8_t *fractal_opencl_render(const fractal_config *config,
-                               char *error, size_t error_size)
-{
-    uint8_t *rgba = malloc(config->width * config->height * 4);
-    if (rgba == NULL) {
-        snprintf(error, error_size, "Out of memory");
-        return NULL;
-    }
-
-    pthread_mutex_lock(&shared_state_mutex);
-    cl_int status = CL_SUCCESS;
-    if (shared_state.kernel == NULL) {
-        status = create_state(&shared_state);
-        if (status != CL_SUCCESS)
-            release_state(&shared_state);
-    }
-    if (status == CL_SUCCESS)
-        status = render_image(&shared_state, config, rgba);
-    pthread_mutex_unlock(&shared_state_mutex);
-
-    if (status != CL_SUCCESS) {
-        snprintf(error, error_size, "OpenCL error %d", status);
-        free(rgba);
-        return NULL;
-    }
-    return rgba;
+    return success;
 }
 
 void fractal_opencl_shutdown(void)
 {
-    pthread_mutex_lock(&shared_state_mutex);
     release_state(&shared_state);
-    pthread_mutex_unlock(&shared_state_mutex);
 }
 
 #endif
