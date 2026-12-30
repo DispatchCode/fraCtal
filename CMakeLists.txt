@@ -1,4 +1,13 @@
-cmake_minimum_required(VERSION 3.12)
+cmake_minimum_required(VERSION 3.14)
+
+# Keep generated files out of the source tree.
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
+    message(FATAL_ERROR
+        "Do not build in the source directory. Clean it and use the build folder:\n"
+        "  rm -rf CMakeCache.txt CMakeFiles\n"
+        "  cmake --workflow --preset default")
+endif()
+
 project(fraCtal C)
 
 # Without a build type CMake compiles with no optimizations at all.
@@ -10,20 +19,15 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
+# ---- Dependencies ----
+
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2)
 find_package(Threads REQUIRED)
 find_package(OpenCL QUIET)
+include(cmake/Nuklear.cmake)
 
-find_path(NUKLEAR_INCLUDE_DIR nuklear.h PATH_SUFFIXES nuklear)
-find_path(NUKLEAR_SDL_RENDERER_INCLUDE_DIR nuklear_sdl_renderer.h
-    HINTS ${NUKLEAR_INCLUDE_DIR}
-    PATH_SUFFIXES nuklear demo/sdl_renderer)
-if(NOT NUKLEAR_INCLUDE_DIR OR NOT NUKLEAR_SDL_RENDERER_INCLUDE_DIR)
-    message(FATAL_ERROR
-        "Nuklear headers not found. Install nuklear.h and nuklear_sdl_renderer.h, "
-        "or set NUKLEAR_INCLUDE_DIR and NUKLEAR_SDL_RENDERER_INCLUDE_DIR.")
-endif()
+# ---- Executable ----
 
 add_executable(fraCtal
     src/main.c
@@ -38,21 +42,27 @@ add_executable(fraCtal
     src/escape_time.c
     src/opencl_renderer.c
     src/lib/lodepng/lodepng.c)
+target_include_directories(fraCtal PRIVATE src)
+target_compile_options(fraCtal PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(fraCtal PRIVATE nuklear PkgConfig::SDL2 Threads::Threads m)
 
-target_include_directories(fraCtal PRIVATE
-    src
-    ${NUKLEAR_INCLUDE_DIR}
-    ${NUKLEAR_SDL_RENDERER_INCLUDE_DIR})
-target_compile_definitions(fraCtal PRIVATE
-    NK_INCLUDE_FIXED_TYPES
-    NK_INCLUDE_STANDARD_BOOL
-    NK_INCLUDE_STANDARD_IO
-    NK_INCLUDE_STANDARD_VARARGS
-    NK_INCLUDE_DEFAULT_ALLOCATOR
-    NK_INCLUDE_VERTEX_BUFFER_OUTPUT
-    NK_INCLUDE_FONT_BAKING
-    NK_INCLUDE_DEFAULT_FONT)
-target_link_libraries(fraCtal PRIVATE PkgConfig::SDL2 Threads::Threads m)
+# ---- CPU renderer ----
+
+# Compile the hot loop for several instruction sets, if the compiler can.
+include(CheckCSourceCompiles)
+check_c_source_compiles("
+    __attribute__((target_clones(\"avx512f\", \"avx2\", \"default\")))
+    int twice(int x) { return 2 * x; }
+    int main(void) { return twice(0); }" FRACTAL_HAVE_TARGET_CLONES)
+if(FRACTAL_HAVE_TARGET_CLONES)
+    target_compile_definitions(fraCtal PRIVATE FRACTAL_HAVE_TARGET_CLONES)
+endif()
+
+# Every variant must produce the same image.
+set_source_files_properties(src/escape_time.c PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+
+# ---- GPU renderer (optional) ----
+
 if(OpenCL_FOUND)
     set(KERNEL_SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/render_fractal.cl)
     set(KERNEL_HEADER ${CMAKE_CURRENT_BINARY_DIR}/generated/render_fractal_cl.h)
@@ -67,19 +77,7 @@ if(OpenCL_FOUND)
     target_include_directories(fraCtal PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
     target_compile_definitions(fraCtal PRIVATE FRACTAL_HAVE_OPENCL)
     target_link_libraries(fraCtal PRIVATE OpenCL::OpenCL)
-    message(STATUS "OpenCL support enabled (runtime GPU detection is performed at launch)")
+    message(STATUS "GPU rendering: enabled")
 else()
-    message(STATUS "OpenCL development files not found; CPU rendering remains available")
-endif()
-target_compile_options(fraCtal PRIVATE -Wall -Wextra -Wpedantic)
-
-# Let every SIMD variant of the CPU renderer produce the same image.
-set_source_files_properties(src/escape_time.c PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
-include(CheckCSourceCompiles)
-check_c_source_compiles("
-    __attribute__((target_clones(\"avx512f\", \"avx2\", \"default\")))
-    int twice(int x) { return 2 * x; }
-    int main(void) { return twice(0); }" FRACTAL_HAVE_TARGET_CLONES)
-if(FRACTAL_HAVE_TARGET_CLONES)
-    target_compile_definitions(fraCtal PRIVATE FRACTAL_HAVE_TARGET_CLONES)
+    message(STATUS "GPU rendering: disabled (OpenCL development files not found)")
 endif()
