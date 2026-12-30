@@ -6,7 +6,8 @@ A fast Mandelbrot and Julia explorer written in C. Zoom with the mouse wheel, dr
 
 - Renders on the **CPU** (threads and SIMD) or on the **GPU** (OpenCL, optional)
 - Adds iterations and resolution as you zoom in
-- Two ways to color, with ready-made palettes and live preview
+- Two ways to color, with ready-made palettes; colors change instantly, even in a deep zoom
+- Every setting is explained: move the mouse over its **?**
 
 ## Quick start
 
@@ -39,32 +40,29 @@ cmake --workflow --preset default    # defined in CMakePresets.json
 | Move | drag the image |
 | Go back to the full view | **Reset view** |
 | Apply the edited settings | **Render** (it lights up when needed) |
-| Export the image | **Save PNG** |
+| Understand a setting | mouse over the **?** at its right |
+| Export the image | **Save PNG**; you can keep exploring while it saves |
 | Quit | <kbd>Esc</kbd> |
 
 ## Colors
 
-### Position RGB
+In the **Colors** section choose how to color, then pick a palette or set your own colors.
 
-Red follows the horizontal position and blue the vertical one. Green lights up the details near the set.
+![The Colors section and a help text](docs/images/help.png)
 
-| Mandelbrot | Julia |
+### By position
+
+The background changes from left to right and from top to bottom. A glow lights up the filaments near the set.
+
+| Classic | Sunset |
 |:---:|:---:|
-| ![Mandelbrot set](docs/images/mandelbrot.png) | ![Julia set](docs/images/julia.png) |
+| ![Classic palette](docs/images/seahorse.png) | ![Sunset palette](docs/images/sunset.png) |
+| **Aurora** | **Night** |
+| ![Aurora palette](docs/images/aurora.png) | ![Night palette](docs/images/night.png) |
 
-| Setting | Effect |
-|---------|--------|
-| Red, Blue | color at the two ends of the image |
-| Green from iteration | higher values give a thinner green area |
-| Green intensity | how bright the green gets |
-| Minimum green | green inside the set |
-| Fade red and blue near the set | darkens the points that take long to escape |
+### By speed
 
-### Gradient
-
-The color depends on how fast a point escapes. In the **Colors** section click **Gradient**: four buttons with ready-made palettes appear. Pick one, or choose your own colors below them.
-
-![Colors section with Gradient selected](docs/images/gradient-panel.png)
+The color depends on how fast a point escapes.
 
 | Ocean | Fire |
 |:---:|:---:|
@@ -76,16 +74,16 @@ The color depends on how fast a point escapes. In the **Colors** section click *
 
 ## Places to visit
 
-Type the bounds in the **View** section. Both images use Position RGB and 1500 iterations.
+Type the bounds in the **View** section. The images use the Classic palette and 1500 iterations.
 
 | | Left | Right | Bottom | Top |
 |---|---|---|---|---|
-| **Seahorse valley** | -0.7523 | -0.7403 | 0.106825 | 0.113575 |
+| **Seahorse valley** (above, in Colors) | -0.7523 | -0.7403 | 0.106825 | 0.113575 |
 | **Five-armed bulb** | -0.65 | -0.35 | -0.664375 | -0.495625 |
 
-| Seahorse valley | Five-armed bulb |
+| Five-armed bulb | A Julia set |
 |:---:|:---:|
-| ![Seahorse valley](docs/images/seahorse.png) | ![Five-armed bulb](docs/images/bulb.png) |
+| ![Five-armed bulb](docs/images/bulb.png) | ![Julia set](docs/images/julia.png) |
 
 ## How it works
 
@@ -102,10 +100,13 @@ A **Julia set** uses the same formula, but *c* is the same for the whole image a
 | File | Content |
 |------|---------|
 | `src/mandelbrot.c` | settings, validation, PNG export |
-| `src/cpu_renderer.c` | threads and colors on the CPU |
+| `src/cpu_renderer.c` | how fast each point escapes, on the CPU |
 | `src/escape_time.c` | the hot loop, 16 points at a time |
-| `src/opencl_renderer.c`, `src/render_fractal.cl` | GPU rendering |
+| `src/opencl_renderer.c`, `src/render_fractal.cl` | the same, on the GPU |
+| `src/coloring.c` | from escape speed to colors |
+| `src/parallel_rows.c` | splits the work among threads |
 | `src/render_task.c` | rendering in the background |
+| `src/save_task.c` | saving in the background |
 | `src/gui.c` | window and main loop |
 | `src/gui_panel.c`, `src/gui_widgets.c` | side panel |
 | `src/gui_preview.c` | image, zoom and drag |
