@@ -38,6 +38,7 @@ void fractal_config_defaults(fractal_config *config)
             .blue_top = 0.0,
             .blue_bottom = 255.0,
             .green_from_iteration = 32,
+            .green_intensity = 160,
             .green_minimum = 0,
             .fade_near_set = true
         }

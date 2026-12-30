@@ -144,6 +144,7 @@ static bool axis_settings(struct nk_context *ctx, axis_palette *palette)
     nk_layout_row_dynamic(ctx, ROW_HEIGHT, 1);
     changed |= widget_count(ctx, "Green from iteration", &palette->green_from_iteration,
                             0, FRACTAL_MAX_ITERATIONS, 1);
+    changed |= widget_count(ctx, "Green intensity", &palette->green_intensity, 0, 255, 5);
     changed |= widget_count(ctx, "Minimum green", &palette->green_minimum, 0, 255, 1);
     changed |= nk_checkbox_label(ctx, "Fade red and blue near the set",
                                  &palette->fade_near_set);

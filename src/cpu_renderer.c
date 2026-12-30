@@ -64,22 +64,33 @@ static void color_by_iterations(const render_job *job, uint8_t *pixel,
                 interpolate(palette->outer.b, palette->edge.b, amount));
 }
 
-static void color_by_position(const render_job *job, uint8_t *pixel,
-                              size_t x, size_t y, double iterations)
+/* Iterations span orders of magnitude, so the curve works on their logarithm:
+ * progress goes from 0 at the first green iteration to 1 at the limit. */
+static double green_channel(const axis_palette *palette, double iterations, double limit)
+{
+    double first = fmax((double)palette->green_from_iteration, 1.0);
+    if (iterations <= first)
+        return 0.0;
+    double progress = iterations < limit ? log(iterations / first) / log(limit / first) : 1.0;
+    double peak = 4.0 * progress * (1.0 - progress);
+    return (double)palette->green_intensity * peak +
+           (double)palette->green_minimum * progress;
+}
+
+static void color_by_position(const render_job *job, uint8_t *pixel, size_t x, size_t y,
+                              double iterations, double magnitude_squared)
 {
     const fractal_config *config = job->config;
     const axis_palette *palette = &config->axis;
     double limit = (double)job->iteration_limit;
-    double threshold = (double)palette->green_from_iteration;
+    bool escaped = magnitude_squared >= config->escape_radius_squared;
+    double smoothed = escaped ? smooth_iterations(iterations, magnitude_squared) : limit;
 
     double red = palette->red_left + (palette->red_right - palette->red_left) *
                  (double)x / (double)config->width;
     double blue = palette->blue_top + (palette->blue_bottom - palette->blue_top) *
                   (double)y / (double)config->height;
-    double green = 0.0;
-    if (iterations >= threshold)
-        green = 255.0 - (iterations + threshold) / (limit + threshold) *
-                (255.0 - (double)palette->green_minimum);
+    double green = green_channel(palette, smoothed, limit);
 
     double fade = 1.0;
     if (palette->fade_near_set) {
@@ -127,7 +138,8 @@ static void render_row(const render_job *job, size_t y)
             compute_batch(job, &batch, x, point_im);
 
         if (config->color_mode == FRACTAL_COLOR_AXIS_GRADIENT)
-            color_by_position(job, row + 4 * x, x, y, batch.iterations[lane]);
+            color_by_position(job, row + 4 * x, x, y, batch.iterations[lane],
+                              batch.magnitude_squared[lane]);
         else
             color_by_iterations(job, row + 4 * x, batch.iterations[lane],
                                 batch.magnitude_squared[lane]);

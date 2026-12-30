@@ -35,12 +35,16 @@ typedef struct iteration_palette {
 } iteration_palette;
 
 /* FRACTAL_COLOR_AXIS_GRADIENT: red follows x, blue follows y, green follows
- * the iteration count. Channel values range from 0 to 255. */
+ * the iteration count. Channel values range from 0 to 255.
+ *
+ * Green fades in from green_from_iteration, peaks at green_intensity and fades
+ * out to green_minimum at the iteration limit. */
 typedef struct axis_palette {
     double red_left, red_right;
     double blue_top, blue_bottom;
-    size_t green_from_iteration; /* green is 0 below this count */
-    size_t green_minimum;        /* green at the iteration limit */
+    size_t green_from_iteration; /* green is 0 up to this count */
+    size_t green_intensity;
+    size_t green_minimum;
     bool fade_near_set;          /* darken red and blue as iterations grow */
 } axis_palette;
 

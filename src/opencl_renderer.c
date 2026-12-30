@@ -42,7 +42,7 @@ typedef struct kernel_params {
     cl_double julia_re, julia_im;
     cl_double escape_radius_squared;
     cl_double red_left, red_right, blue_top, blue_bottom;
-    cl_double green_from_iteration, green_minimum;
+    cl_double green_from_iteration, green_intensity, green_minimum;
     cl_uint width, height, iteration_limit;
     cl_uint is_julia, color_by_position, fade_near_set;
     cl_uchar4 outer, edge, inside;
@@ -234,6 +234,7 @@ static kernel_params make_params(const fractal_config *config)
         .blue_top = config->axis.blue_top,
         .blue_bottom = config->axis.blue_bottom,
         .green_from_iteration = (cl_double)config->axis.green_from_iteration,
+        .green_intensity = (cl_double)config->axis.green_intensity,
         .green_minimum = (cl_double)config->axis.green_minimum,
         .width = (cl_uint)config->width,
         .height = (cl_uint)config->height,

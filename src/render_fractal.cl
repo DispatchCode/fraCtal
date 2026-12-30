@@ -12,7 +12,7 @@ typedef struct {
     double julia_re, julia_im;
     double escape_radius_squared;
     double red_left, red_right, blue_top, blue_bottom;
-    double green_from_iteration, green_minimum;
+    double green_from_iteration, green_intensity, green_minimum;
     uint width, height, iteration_limit;
     uint is_julia, color_by_position, fade_near_set;
     uchar4 outer, edge, inside;
@@ -49,16 +49,26 @@ uchar4 color_by_iterations(const kernel_params *p, uint iterations, double magni
     return convert_uchar4_sat_rtz(outer + (edge - outer) * clamp(amount, 0.0, 1.0));
 }
 
-uchar4 color_by_position(const kernel_params *p, uint x, uint y, uint iterations)
+/* Same curve as green_channel in cpu_renderer.c. */
+double green_channel(const kernel_params *p, double iterations, double limit)
+{
+    double first = fmax(p->green_from_iteration, 1.0);
+    if (iterations <= first)
+        return 0.0;
+    double progress = iterations < limit ? log(iterations / first) / log(limit / first) : 1.0;
+    double peak = 4.0 * progress * (1.0 - progress);
+    return p->green_intensity * peak + p->green_minimum * progress;
+}
+
+uchar4 color_by_position(const kernel_params *p, uint x, uint y,
+                         uint iterations, double magnitude_squared)
 {
     double limit = p->iteration_limit;
-    double threshold = p->green_from_iteration;
+    bool escaped = magnitude_squared >= p->escape_radius_squared;
+    double smoothed = escaped ? smooth_iterations(iterations, magnitude_squared) : limit;
     double red = p->red_left + (p->red_right - p->red_left) * x / p->width;
     double blue = p->blue_top + (p->blue_bottom - p->blue_top) * y / p->height;
-    double green = 0.0;
-    if (iterations >= threshold)
-        green = 255.0 - (iterations + threshold) / (limit + threshold) *
-                        (255.0 - p->green_minimum);
+    double green = green_channel(p, smoothed, limit);
 
     double fade = 1.0;
     if (p->fade_near_set) {
@@ -103,7 +113,7 @@ __kernel void render_fractal(__global uchar4 *pixels, const kernel_params p)
     }
 
     uchar4 color = p.color_by_position
-                       ? color_by_position(&p, x, y, iterations)
+                       ? color_by_position(&p, x, y, iterations, magnitude_squared)
                        : color_by_iterations(&p, iterations, magnitude_squared);
     color.w = 255;
     pixels[index] = color;
