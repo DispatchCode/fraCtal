@@ -1,62 +1,90 @@
 #ifndef FRACTAL_MANDELBROT_H
 #define FRACTAL_MANDELBROT_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
+#define FRACTAL_MAX_DIMENSION 8192
+#define FRACTAL_MAX_ITERATIONS 1000000
+
 typedef enum fractal_kind {
-    FRACTAL_MANDELBROT = 0,
-    FRACTAL_JULIA = 1
+    FRACTAL_MANDELBROT,
+    FRACTAL_JULIA
 } fractal_kind;
 
 typedef enum fractal_backend {
-    FRACTAL_BACKEND_CPU = 0,
-    FRACTAL_BACKEND_OPENCL = 1
+    FRACTAL_BACKEND_CPU,
+    FRACTAL_BACKEND_OPENCL
 } fractal_backend;
 
 typedef enum fractal_color_mode {
-    FRACTAL_COLOR_ITERATION_GRADIENT = 0,
-    FRACTAL_COLOR_AXIS_GRADIENT = 1
+    FRACTAL_COLOR_ITERATION_GRADIENT,
+    FRACTAL_COLOR_AXIS_GRADIENT
 } fractal_color_mode;
 
+typedef struct rgb_color {
+    uint8_t r, g, b;
+} rgb_color;
+
+/* FRACTAL_COLOR_ITERATION_GRADIENT: the iteration count picks the color. */
+typedef struct iteration_palette {
+    rgb_color outer;  /* points that escape immediately */
+    rgb_color edge;   /* points that escape at the iteration limit */
+    rgb_color inside; /* points that never escape */
+} iteration_palette;
+
+/* FRACTAL_COLOR_AXIS_GRADIENT: red follows x, blue follows y, green follows
+ * the iteration count. Channel values range from 0 to 255. */
+typedef struct axis_palette {
+    double red_left, red_right;
+    double blue_top, blue_bottom;
+    size_t green_from_iteration; /* green is 0 below this count */
+    size_t green_minimum;        /* green at the iteration limit */
+    bool fade_near_set;          /* darken red and blue as iterations grow */
+} axis_palette;
+
 typedef struct fractal_config {
-    size_t width;
-    size_t height;
-    size_t max_iterations;
-    size_t thread_count;
-    int adaptive_iterations;
-    int adaptive_resolution;
     fractal_backend backend;
-    fractal_color_mode color_mode;
+    size_t thread_count; /* CPU backend only */
+
     fractal_kind kind;
-    double escape_radius;
-    double red_a;
-    double red_b;
-    double blue_a;
-    double blue_b;
-    size_t val_in;
-    size_t val_out;
-    int attenuation;
-    double x_min;
-    double x_max;
-    double y_min;
-    double y_max;
-    double julia_re;
-    double julia_im;
-    uint8_t inside_color[3];
-    uint8_t color_start[3];
-    uint8_t color_end[3];
+    double julia_re, julia_im;
+
+    double x_min, x_max;
+    double y_min, y_max;
+
+    size_t width, height;
+    size_t max_iterations;
+    double escape_radius_squared;
+    bool adaptive_iterations;
+    bool adaptive_resolution;
+
+    fractal_color_mode color_mode;
+    iteration_palette gradient;
+    axis_palette axis;
 } fractal_config;
 
 void fractal_config_defaults(fractal_config *config);
+void fractal_reset_view(fractal_config *config);
 
-/* Allocates width * height RGBA bytes and stores the address in rgba_out. */
-int fractal_render(const fractal_config *config, uint8_t **rgba_out);
+/* Iteration limit after the optional increase with zoom. */
 size_t fractal_effective_iterations(const fractal_config *config);
-int fractal_backend_available(fractal_backend backend,
-                              char *device_name, size_t device_name_size);
 
-unsigned fractal_save_png(const char *filename, const uint8_t *rgba,
-                          size_t width, size_t height);
+/* Factor (1 to 4) applied to width and height by adaptive_resolution. */
+size_t fractal_resolution_scale(const fractal_config *config);
+
+/* Writes the device name, or the reason why the backend is unavailable. */
+bool fractal_backend_available(fractal_backend backend,
+                               char *description, size_t description_size);
+
+/* Returns width * height RGBA pixels to be released with free(), or NULL
+ * after writing the reason to error. */
+uint8_t *fractal_render(const fractal_config *config,
+                        char *error, size_t error_size);
+
+/* Returns NULL on success, otherwise a description of the error. */
+const char *fractal_save_png(const char *filename, const uint8_t *rgba,
+                             size_t width, size_t height);
 
 #endif

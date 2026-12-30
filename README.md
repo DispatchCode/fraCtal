@@ -13,7 +13,18 @@
 ✅ SDL2 and Nuklear graphical interface
 
 ## GUI and architecture
-The GUI is implemented in `src/gui.c`; the renderer in `src/mandelbrot.c` only receives a `fractal_config` and returns an RGBA image.
+The renderer only receives a `fractal_config` and returns an RGBA image; it knows nothing about the GUI.
+
+| File | Content |
+|------|---------|
+| `src/mandelbrot.c` | configuration, validation, choice of the backend, PNG export |
+| `src/cpu_renderer.c` | threads and coloring on the CPU |
+| `src/escape_time.c` | the hot loop: iterates 16 points at a time with SIMD instructions |
+| `src/opencl_renderer.c`, `src/render_fractal.cl` | OpenCL host code and kernel (embedded at build time) |
+| `src/gui.c` | window and main loop |
+| `src/gui_panel.c`, `src/gui_widgets.c` | side panel, and the widgets and style it uses |
+| `src/gui_preview.c` | image, zoom and pan |
+| `src/render_task.c` | background rendering |
 
 ## Dependencies
 
@@ -56,9 +67,19 @@ cmake --build build -j
 ./build/fraCtal
 ```
 
-Use the controls at the top of the panel to select CPU or OpenCL GPU; the selected device or CPU thread count is shown alongside. Configure Mandelbrot or Julia, view bounds, output dimensions, base iterations, and the escape threshold. **Coordinate RGB** mode exposes red/blue ranges, green threshold/offset, and attenuation. **Iteration gradient** mode provides visual color pickers and hex (`RRGGBB`) fields for the interior and gradient endpoints. The mouse wheel zooms into the preview and dragging pans it; press **Render** to apply manually changed settings. **Save PNG** writes the current image to the selected path.
+The default build type is `Release`; use `-DCMAKE_BUILD_TYPE=Debug` for debugging.
 
-The renderer uses smooth iteration coloring and can raise both the iteration budget and output resolution as the view zooms in; each option can be disabled in the GUI. Choose the number of logical CPU threads, or use all available CPUs. The GUI offers OpenCL only if the build includes its development files and a compatible GPU with double precision is detected at runtime. CPU rendering remains available as a fallback choice.
+The side panel only shows the settings that matter for the current choices:
+
+- **Compute on**: CPU, with the number of threads, or GPU, with the device name. The GPU needs OpenCL development files at build time and a device with double precision; otherwise only the CPU settings are shown.
+- **Fractal**: Mandelbrot or Julia; the constant `c` appears for Julia only.
+- **Colors**: applied immediately.
+  - **Gradient** colors points by how fast they escape. Pick a preset, or set each color with the picker or as `RRGGBB`.
+  - **Position RGB** makes red follow the x axis, blue the y axis and green the iteration count.
+- **Quality**: base size, iterations and escape radius. Iterations and resolution can grow while zooming in; the last line shows the values in use.
+- **View**: exact bounds of the complex plane.
+
+The mouse wheel zooms into the image and dragging pans it. The **Render** button lights up when there are settings to apply. **Save PNG** writes the current image to the path at its left.
 
 Comparison between 1 vs 4 threads:
 
@@ -81,6 +102,16 @@ double red_a  = 0.0, red_b  = 255.0;
 double rstepx = (red_b - red_a) / coords->w;
 double bstepy = (blue_b - blue_a) / coords->h;
 ```
+
+In the current code and in the GUI these parameters are called:
+
+| Below | `axis_palette` | GUI (Position RGB) |
+|-------|----------------|--------------------|
+| `red_a`, `red_b` | `red_left`, `red_right` | Red: Left, Right |
+| `blue_a`, `blue_b` | `blue_top`, `blue_bottom` | Blue: Top, Bottom |
+| `val_in` | `green_from_iteration` | Green from iteration |
+| `val_out` | `green_minimum` | Minimum green |
+| `atten` | `fade_near_set` | Fade red and blue near the set |
 
 The way the green channel get computed is the following:
 ```C

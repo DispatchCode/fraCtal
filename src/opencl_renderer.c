@@ -1,337 +1,319 @@
 #include "include/opencl_renderer.h"
 
 #include <stdio.h>
-#include <pthread.h>
-#include <stdlib.h>
-#include <string.h>
 
-#ifdef FRACTAL_HAVE_OPENCL
-#define CL_TARGET_OPENCL_VERSION 120
-#include <CL/cl.h>
+#ifndef FRACTAL_HAVE_OPENCL
 
-#include "opencl_kernel.h"
-
-static int has_extension(const char *extensions, const char *name)
+bool fractal_opencl_available(char *description, size_t description_size)
 {
-    size_t name_length = strlen(name);
-    const char *match = extensions;
-    while ((match = strstr(match, name)) != NULL) {
-        if ((match == extensions || match[-1] == ' ') &&
-            (match[name_length] == '\0' || match[name_length] == ' '))
-            return 1;
-        match += name_length;
-    }
-    return 0;
+    snprintf(description, description_size, "CPU only: built without OpenCL");
+    return false;
 }
 
-static cl_device_id find_fp64_gpu(int *uses_amd_extension)
+uint8_t *fractal_opencl_render(const fractal_config *config,
+                               char *error, size_t error_size)
 {
-    cl_uint platform_count = 0;
-    if (clGetPlatformIDs(0, NULL, &platform_count) != CL_SUCCESS || platform_count == 0)
-        return NULL;
-
-    cl_platform_id *platforms = calloc(platform_count, sizeof(*platforms));
-    if (platforms == NULL || clGetPlatformIDs(platform_count, platforms, NULL) != CL_SUCCESS) {
-        free(platforms);
-        return NULL;
-    }
-
-    cl_device_id selected = NULL;
-    for (cl_uint p = 0; p < platform_count && selected == NULL; ++p) {
-        cl_uint device_count = 0;
-        if (clGetDeviceIDs(platforms[p], CL_DEVICE_TYPE_GPU, 0, NULL, &device_count) != CL_SUCCESS ||
-            device_count == 0)
-            continue;
-
-        cl_device_id *devices = calloc(device_count, sizeof(*devices));
-        if (devices == NULL || clGetDeviceIDs(platforms[p], CL_DEVICE_TYPE_GPU,
-                                               device_count, devices, NULL) != CL_SUCCESS) {
-            free(devices);
-            continue;
-        }
-
-        for (cl_uint d = 0; d < device_count && selected == NULL; ++d) {
-            cl_device_fp_config fp64_config = 0;
-            size_t extensions_size = 0;
-            if (clGetDeviceInfo(devices[d], CL_DEVICE_DOUBLE_FP_CONFIG, sizeof(fp64_config),
-                                &fp64_config, NULL) != CL_SUCCESS || fp64_config == 0 ||
-                clGetDeviceInfo(devices[d], CL_DEVICE_EXTENSIONS, 0, NULL,
-                                &extensions_size) != CL_SUCCESS || extensions_size == 0)
-                continue;
-
-            char *extensions = malloc(extensions_size);
-            if (extensions == NULL)
-                continue;
-            if (clGetDeviceInfo(devices[d], CL_DEVICE_EXTENSIONS, extensions_size,
-                                extensions, NULL) == CL_SUCCESS) {
-                if (has_extension(extensions, "cl_khr_fp64")) {
-                    selected = devices[d];
-                    *uses_amd_extension = 0;
-                } else if (has_extension(extensions, "cl_amd_fp64")) {
-                    selected = devices[d];
-                    *uses_amd_extension = 1;
-                }
-            }
-            free(extensions);
-        }
-        free(devices);
-    }
-
-    free(platforms);
-    return selected;
-}
-
-static void copy_device_name(cl_device_id device, char *name, size_t name_size)
-{
-    if (name == NULL || name_size == 0)
-        return;
-    name[0] = '\0';
-    size_t required = 0;
-    if (clGetDeviceInfo(device, CL_DEVICE_NAME, 0, NULL, &required) != CL_SUCCESS || required == 0)
-        return;
-    char *device_name = malloc(required);
-    if (device_name == NULL)
-        return;
-    if (clGetDeviceInfo(device, CL_DEVICE_NAME, required, device_name, NULL) == CL_SUCCESS) {
-        snprintf(name, name_size, "%s", device_name);
-    }
-    free(device_name);
-}
-
-typedef struct opencl_state {
-    cl_device_id device;
-    cl_context context;
-    cl_command_queue queue;
-    cl_program program;
-    cl_kernel kernel;
-    int uses_amd_extension;
-} opencl_state;
-
-static opencl_state cached_opencl_state;
-static pthread_mutex_t opencl_mutex = PTHREAD_MUTEX_INITIALIZER;
-
-static int initialize_opencl(char *error_message, size_t error_message_size)
-{
-    if (cached_opencl_state.kernel != NULL)
-        return 0;
-
-    cl_int error = CL_SUCCESS;
-    cached_opencl_state.device = find_fp64_gpu(&cached_opencl_state.uses_amd_extension);
-    if (cached_opencl_state.device == NULL) {
-        if (error_message != NULL && error_message_size > 0)
-            snprintf(error_message, error_message_size,
-                     "No OpenCL GPU with double precision support was found");
-        return -1;
-    }
-
-    cached_opencl_state.context = clCreateContext(NULL, 1, &cached_opencl_state.device,
-                                                   NULL, NULL, &error);
-    if (cached_opencl_state.context == NULL || error != CL_SUCCESS)
-        goto failed;
-    cached_opencl_state.queue = clCreateCommandQueue(cached_opencl_state.context,
-                                                      cached_opencl_state.device, 0, &error);
-    if (cached_opencl_state.queue == NULL || error != CL_SUCCESS)
-        goto failed;
-    const char *source = fractal_opencl_kernel;
-    size_t source_length = strlen(source);
-    cached_opencl_state.program = clCreateProgramWithSource(cached_opencl_state.context,
-        1, &source, &source_length, &error);
-    if (cached_opencl_state.program == NULL || error != CL_SUCCESS)
-        goto failed;
-
-    if (clBuildProgram(cached_opencl_state.program, 1, &cached_opencl_state.device,
-                       cached_opencl_state.uses_amd_extension ?
-                       "-cl-std=CL1.2 -DUSE_AMD_FP64" : "-cl-std=CL1.2",
-                       NULL, NULL) != CL_SUCCESS) {
-        size_t log_size = 0;
-        (void)clGetProgramBuildInfo(cached_opencl_state.program, cached_opencl_state.device,
-                                    CL_PROGRAM_BUILD_LOG, 0, NULL, &log_size);
-        if (error_message != NULL && error_message_size > 0 && log_size > 1) {
-            size_t copy_size = log_size < error_message_size ? log_size : error_message_size - 1;
-            (void)clGetProgramBuildInfo(cached_opencl_state.program, cached_opencl_state.device,
-                                        CL_PROGRAM_BUILD_LOG, copy_size, error_message, NULL);
-            error_message[copy_size] = '\0';
-        }
-        goto failed;
-    }
-    cached_opencl_state.kernel = clCreateKernel(cached_opencl_state.program,
-                                                 "render_fractal", &error);
-    if (cached_opencl_state.kernel == NULL || error != CL_SUCCESS)
-        goto failed;
-    return 0;
-
-failed:
-    if (error_message != NULL && error_message_size > 0 && error_message[0] == '\0')
-        snprintf(error_message, error_message_size,
-                 "OpenCL initialization failed (error %d)", error);
-    if (cached_opencl_state.kernel != NULL) clReleaseKernel(cached_opencl_state.kernel);
-    if (cached_opencl_state.program != NULL) clReleaseProgram(cached_opencl_state.program);
-    if (cached_opencl_state.queue != NULL) clReleaseCommandQueue(cached_opencl_state.queue);
-    if (cached_opencl_state.context != NULL) clReleaseContext(cached_opencl_state.context);
-    memset(&cached_opencl_state, 0, sizeof(cached_opencl_state));
-    return -1;
-}
-
-int fractal_opencl_available(char *device_name, size_t device_name_size)
-{
-    static int has_cached_device = -1;
-    static char cached_name[128];
-    if (has_cached_device < 0) {
-        int uses_amd_extension = 0;
-        cl_device_id device = find_fp64_gpu(&uses_amd_extension);
-        has_cached_device = device != NULL;
-        if (device != NULL)
-            copy_device_name(device, cached_name, sizeof(cached_name));
-    }
-    if (!has_cached_device) {
-        if (device_name != NULL && device_name_size > 0)
-            snprintf(device_name, device_name_size, "No compatible OpenCL GPU with FP64 found");
-        return 0;
-    }
-    if (device_name != NULL && device_name_size > 0)
-        snprintf(device_name, device_name_size, "%s", cached_name);
-    return 1;
-}
-
-int fractal_opencl_render(const fractal_config *config, uint8_t **rgba_out,
-                          char *error_message, size_t error_message_size)
-{
-    int result = -1;
-    cl_int error = CL_SUCCESS;
-    cl_mem output_buffer = NULL;
-    uint8_t *pixels = NULL;
-
-    if (error_message != NULL && error_message_size > 0)
-        error_message[0] = '\0';
-    pthread_mutex_lock(&opencl_mutex);
-    if (initialize_opencl(error_message, error_message_size) != 0) {
-        pthread_mutex_unlock(&opencl_mutex);
-        return -1;
-    }
-
-    const size_t pixel_count = config->width * config->height;
-    const size_t byte_count = pixel_count * 4;
-    const size_t global_size = (pixel_count + 63U) & ~(size_t)63U;
-    cl_uint width = (cl_uint)config->width;
-    cl_uint height = (cl_uint)config->height;
-    cl_uint max_iterations = (cl_uint)fractal_effective_iterations(config);
-    cl_uint kind = config->kind == FRACTAL_JULIA ? 1U : 0U;
-    cl_uint color_mode = config->color_mode == FRACTAL_COLOR_AXIS_GRADIENT ? 1U : 0U;
-    cl_ulong val_in = (cl_ulong)config->val_in;
-    cl_ulong val_out = (cl_ulong)config->val_out;
-    cl_uint attenuation = config->attenuation ? 1U : 0U;
-
-    output_buffer = clCreateBuffer(cached_opencl_state.context, CL_MEM_WRITE_ONLY,
-                                   byte_count, NULL, &error);
-    if (output_buffer == NULL || error != CL_SUCCESS)
-        goto opencl_error;
-
-    double bounds[] = {config->x_min, config->x_max, config->y_min, config->y_max,
-                       config->julia_re, config->julia_im};
-    double colors_axis[] = {config->red_a, config->red_b, config->blue_a, config->blue_b};
-    cl_uchar colors[] = {config->inside_color[0], config->inside_color[1], config->inside_color[2],
-                         config->color_start[0], config->color_start[1], config->color_start[2],
-                         config->color_end[0], config->color_end[1], config->color_end[2]};
-#define SET_KERNEL_ARG(index, value) \
-    do { error = clSetKernelArg(cached_opencl_state.kernel, index, sizeof(value), &(value)); \
-         if (error != CL_SUCCESS) goto opencl_error; } while (0)
-    SET_KERNEL_ARG(0, output_buffer);
-    SET_KERNEL_ARG(1, width);
-    SET_KERNEL_ARG(2, height);
-    SET_KERNEL_ARG(3, max_iterations);
-    SET_KERNEL_ARG(4, kind);
-    for (cl_uint i = 0; i < 6; ++i) {
-        error = clSetKernelArg(cached_opencl_state.kernel, 5 + i, sizeof(double), &bounds[i]);
-        if (error != CL_SUCCESS)
-            goto opencl_error;
-    }
-    error = clSetKernelArg(cached_opencl_state.kernel, 11, sizeof(config->escape_radius),
-                           &config->escape_radius);
-    if (error != CL_SUCCESS)
-        goto opencl_error;
-    SET_KERNEL_ARG(12, color_mode);
-    for (cl_uint i = 0; i < 4; ++i) {
-        error = clSetKernelArg(cached_opencl_state.kernel, 13 + i, sizeof(double),
-                               &colors_axis[i]);
-        if (error != CL_SUCCESS)
-            goto opencl_error;
-    }
-    SET_KERNEL_ARG(17, val_in);
-    SET_KERNEL_ARG(18, val_out);
-    SET_KERNEL_ARG(19, attenuation);
-    for (cl_uint i = 0; i < 9; ++i) {
-        error = clSetKernelArg(cached_opencl_state.kernel, 20 + i, sizeof(cl_uchar), &colors[i]);
-        if (error != CL_SUCCESS)
-            goto opencl_error;
-    }
-#undef SET_KERNEL_ARG
-
-    error = clEnqueueNDRangeKernel(cached_opencl_state.queue, cached_opencl_state.kernel,
-                                   1, NULL, &global_size, NULL,
-                                   0, NULL, NULL);
-    if (error != CL_SUCCESS)
-        goto opencl_error;
-    error = clFinish(cached_opencl_state.queue);
-    if (error != CL_SUCCESS)
-        goto opencl_error;
-    pixels = malloc(byte_count);
-    if (pixels == NULL) {
-        if (error_message != NULL && error_message_size > 0)
-            snprintf(error_message, error_message_size, "Out of memory for GPU image readback");
-        goto cleanup;
-    }
-    if (clEnqueueReadBuffer(cached_opencl_state.queue, output_buffer, CL_TRUE, 0, byte_count,
-                            pixels, 0, NULL, NULL) != CL_SUCCESS)
-        goto opencl_error;
-
-    *rgba_out = pixels;
-    pixels = NULL;
-    result = 0;
-    goto cleanup;
-
-opencl_error:
-    if (error_message != NULL && error_message_size > 0 && error_message[0] == '\0')
-        snprintf(error_message, error_message_size, "OpenCL operation failed (error %d)", error);
-cleanup:
-    free(pixels);
-    if (output_buffer != NULL) clReleaseMemObject(output_buffer);
-    pthread_mutex_unlock(&opencl_mutex);
-    return result;
+    (void)config;
+    snprintf(error, error_size, "Built without OpenCL support");
+    return NULL;
 }
 
 void fractal_opencl_shutdown(void)
 {
-    pthread_mutex_lock(&opencl_mutex);
-    if (cached_opencl_state.kernel != NULL) clReleaseKernel(cached_opencl_state.kernel);
-    if (cached_opencl_state.program != NULL) clReleaseProgram(cached_opencl_state.program);
-    if (cached_opencl_state.queue != NULL) clReleaseCommandQueue(cached_opencl_state.queue);
-    if (cached_opencl_state.context != NULL) clReleaseContext(cached_opencl_state.context);
-    memset(&cached_opencl_state, 0, sizeof(cached_opencl_state));
-    pthread_mutex_unlock(&opencl_mutex);
 }
 
 #else
 
-int fractal_opencl_available(char *device_name, size_t device_name_size)
+#define CL_TARGET_OPENCL_VERSION 120
+#include <CL/cl.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "render_fractal_cl.h" /* generated from render_fractal.cl */
+
+/* The global size is a multiple of this, so that drivers can always split it
+ * into efficient work groups. */
+#define WORK_SIZE_MULTIPLE 64
+
+/* Must match kernel_params in render_fractal.cl. */
+typedef struct kernel_params {
+    cl_double x_min, x_max, y_min, y_max;
+    cl_double julia_re, julia_im;
+    cl_double escape_radius_squared;
+    cl_double red_left, red_right, blue_top, blue_bottom;
+    cl_double green_from_iteration, green_minimum;
+    cl_uint width, height, iteration_limit;
+    cl_uint is_julia, color_by_position, fade_near_set;
+    cl_uchar4 outer, edge, inside;
+    cl_uint padding;
+} kernel_params;
+
+typedef struct opencl_device {
+    cl_device_id id;
+    bool uses_amd_fp64;
+} opencl_device;
+
+typedef struct opencl_state {
+    opencl_device device;
+    cl_context context;
+    cl_command_queue queue;
+    cl_program program;
+    cl_kernel kernel;
+} opencl_state;
+
+/* Created by the first render and reused by the following ones. */
+static opencl_state shared_state;
+static pthread_mutex_t shared_state_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* Returns a string to be released with free(), or NULL. */
+static char *read_device_string(cl_device_id device, cl_device_info property)
 {
-    if (device_name != NULL && device_name_size > 0)
-        snprintf(device_name, device_name_size, "OpenCL development files were not found at build time");
-    return 0;
+    size_t size = 0;
+    if (clGetDeviceInfo(device, property, 0, NULL, &size) != CL_SUCCESS || size == 0)
+        return NULL;
+    char *text = malloc(size);
+    if (text != NULL &&
+        clGetDeviceInfo(device, property, size, text, NULL) != CL_SUCCESS) {
+        free(text);
+        return NULL;
+    }
+    return text;
 }
 
-int fractal_opencl_render(const fractal_config *config, uint8_t **rgba_out,
-                          char *error_message, size_t error_message_size)
+/* Extension names are separated by spaces and none of them contains another
+ * fp64 name, so a plain substring search is enough. */
+static bool supports_fp64(cl_device_id id, bool *uses_amd_fp64)
 {
-    (void)config;
-    (void)rgba_out;
-    if (error_message != NULL && error_message_size > 0)
-        snprintf(error_message, error_message_size,
-                 "This build has no OpenCL support; install the OpenCL development files and rebuild");
-    return -1;
+    cl_device_fp_config fp64_config = 0;
+    if (clGetDeviceInfo(id, CL_DEVICE_DOUBLE_FP_CONFIG, sizeof(fp64_config),
+                        &fp64_config, NULL) != CL_SUCCESS || fp64_config == 0)
+        return false;
+
+    char *extensions = read_device_string(id, CL_DEVICE_EXTENSIONS);
+    if (extensions == NULL)
+        return false;
+    bool has_khr = strstr(extensions, "cl_khr_fp64") != NULL;
+    bool has_amd = strstr(extensions, "cl_amd_fp64") != NULL;
+    free(extensions);
+
+    *uses_amd_fp64 = !has_khr;
+    return has_khr || has_amd;
+}
+
+static bool find_gpu_on_platform(cl_platform_id platform, opencl_device *found)
+{
+    cl_uint count = 0;
+    if (clGetDeviceIDs(platform, CL_DEVICE_TYPE_GPU, 0, NULL, &count) != CL_SUCCESS ||
+        count == 0)
+        return false;
+
+    bool success = false;
+    cl_device_id *devices = malloc(count * sizeof(*devices));
+    if (devices != NULL &&
+        clGetDeviceIDs(platform, CL_DEVICE_TYPE_GPU, count, devices, NULL) == CL_SUCCESS) {
+        for (cl_uint i = 0; i < count && !success; ++i) {
+            found->id = devices[i];
+            success = supports_fp64(devices[i], &found->uses_amd_fp64);
+        }
+    }
+    free(devices);
+    return success;
+}
+
+/* Finds the first GPU with double precision support. */
+static bool find_gpu(opencl_device *found)
+{
+    cl_uint count = 0;
+    if (clGetPlatformIDs(0, NULL, &count) != CL_SUCCESS || count == 0)
+        return false;
+
+    bool success = false;
+    cl_platform_id *platforms = malloc(count * sizeof(*platforms));
+    if (platforms != NULL && clGetPlatformIDs(count, platforms, NULL) == CL_SUCCESS) {
+        for (cl_uint i = 0; i < count && !success; ++i)
+            success = find_gpu_on_platform(platforms[i], found);
+    }
+    free(platforms);
+    return success;
+}
+
+bool fractal_opencl_available(char *description, size_t description_size)
+{
+    static bool searched = false;
+    static bool available = false;
+    static char name[128] = "CPU only: no compatible OpenCL GPU";
+
+    if (!searched) {
+        searched = true;
+        opencl_device device;
+        available = find_gpu(&device);
+        if (available) {
+            char *device_name = read_device_string(device.id, CL_DEVICE_NAME);
+            snprintf(name, sizeof(name), "%s",
+                     device_name != NULL ? device_name : "Unknown GPU");
+            free(device_name);
+        }
+    }
+    snprintf(description, description_size, "%s", name);
+    return available;
+}
+
+static void release_state(opencl_state *state)
+{
+    if (state->kernel != NULL)
+        clReleaseKernel(state->kernel);
+    if (state->program != NULL)
+        clReleaseProgram(state->program);
+    if (state->queue != NULL)
+        clReleaseCommandQueue(state->queue);
+    if (state->context != NULL)
+        clReleaseContext(state->context);
+    memset(state, 0, sizeof(*state));
+}
+
+static void print_build_log(const opencl_state *state)
+{
+    size_t size = 0;
+    clGetProgramBuildInfo(state->program, state->device.id, CL_PROGRAM_BUILD_LOG,
+                          0, NULL, &size);
+    char *log = calloc(size + 1, 1);
+    if (log != NULL &&
+        clGetProgramBuildInfo(state->program, state->device.id, CL_PROGRAM_BUILD_LOG,
+                              size, log, NULL) == CL_SUCCESS)
+        fprintf(stderr, "OpenCL build log:\n%s\n", log);
+    free(log);
+}
+
+/* On failure the caller releases what has been created so far. */
+static cl_int create_state(opencl_state *state)
+{
+    cl_int status = CL_SUCCESS;
+    if (!find_gpu(&state->device))
+        return CL_DEVICE_NOT_FOUND;
+
+    state->context = clCreateContext(NULL, 1, &state->device.id, NULL, NULL, &status);
+    if (status != CL_SUCCESS)
+        return status;
+    state->queue = clCreateCommandQueue(state->context, state->device.id, 0, &status);
+    if (status != CL_SUCCESS)
+        return status;
+
+    const char *source = render_fractal_cl;
+    state->program = clCreateProgramWithSource(state->context, 1, &source, NULL, &status);
+    if (status != CL_SUCCESS)
+        return status;
+    const char *options = state->device.uses_amd_fp64 ? "-cl-std=CL1.2 -DUSE_AMD_FP64"
+                                                      : "-cl-std=CL1.2";
+    status = clBuildProgram(state->program, 1, &state->device.id, options, NULL, NULL);
+    if (status != CL_SUCCESS) {
+        print_build_log(state);
+        return status;
+    }
+    state->kernel = clCreateKernel(state->program, "render_fractal", &status);
+    return status;
+}
+
+static cl_uchar4 pack_color(rgb_color color)
+{
+    return (cl_uchar4) {{color.r, color.g, color.b, 255}};
+}
+
+static kernel_params make_params(const fractal_config *config)
+{
+    return (kernel_params) {
+        .x_min = config->x_min,
+        .x_max = config->x_max,
+        .y_min = config->y_min,
+        .y_max = config->y_max,
+        .julia_re = config->julia_re,
+        .julia_im = config->julia_im,
+        .escape_radius_squared = config->escape_radius_squared,
+        .red_left = config->axis.red_left,
+        .red_right = config->axis.red_right,
+        .blue_top = config->axis.blue_top,
+        .blue_bottom = config->axis.blue_bottom,
+        .green_from_iteration = (cl_double)config->axis.green_from_iteration,
+        .green_minimum = (cl_double)config->axis.green_minimum,
+        .width = (cl_uint)config->width,
+        .height = (cl_uint)config->height,
+        .iteration_limit = (cl_uint)fractal_effective_iterations(config),
+        .is_julia = config->kind == FRACTAL_JULIA,
+        .color_by_position = config->color_mode == FRACTAL_COLOR_AXIS_GRADIENT,
+        .fade_near_set = config->axis.fade_near_set,
+        .outer = pack_color(config->gradient.outer),
+        .edge = pack_color(config->gradient.edge),
+        .inside = pack_color(config->gradient.inside)
+    };
+}
+
+static cl_int run_kernel(const opencl_state *state, const kernel_params *params,
+                         cl_mem buffer, uint8_t *rgba)
+{
+    size_t pixel_count = (size_t)params->width * params->height;
+    size_t global_size = (pixel_count + WORK_SIZE_MULTIPLE - 1) /
+                         WORK_SIZE_MULTIPLE * WORK_SIZE_MULTIPLE;
+
+    cl_int status = clSetKernelArg(state->kernel, 0, sizeof(buffer), &buffer);
+    if (status == CL_SUCCESS)
+        status = clSetKernelArg(state->kernel, 1, sizeof(*params), params);
+    if (status == CL_SUCCESS)
+        status = clEnqueueNDRangeKernel(state->queue, state->kernel, 1, NULL,
+                                        &global_size, NULL, 0, NULL, NULL);
+    /* The blocking read also waits for the kernel to finish. */
+    if (status == CL_SUCCESS)
+        status = clEnqueueReadBuffer(state->queue, buffer, CL_TRUE, 0, pixel_count * 4,
+                                     rgba, 0, NULL, NULL);
+    return status;
+}
+
+static cl_int render_image(const opencl_state *state, const fractal_config *config,
+                           uint8_t *rgba)
+{
+    cl_int status = CL_SUCCESS;
+    cl_mem buffer = clCreateBuffer(state->context, CL_MEM_WRITE_ONLY,
+                                   config->width * config->height * 4, NULL, &status);
+    if (status != CL_SUCCESS)
+        return status;
+    kernel_params params = make_params(config);
+    status = run_kernel(state, &params, buffer, rgba);
+    clReleaseMemObject(buffer);
+    return status;
+}
+
+uint8_t *fractal_opencl_render(const fractal_config *config,
+                               char *error, size_t error_size)
+{
+    uint8_t *rgba = malloc(config->width * config->height * 4);
+    if (rgba == NULL) {
+        snprintf(error, error_size, "Out of memory");
+        return NULL;
+    }
+
+    pthread_mutex_lock(&shared_state_mutex);
+    cl_int status = CL_SUCCESS;
+    if (shared_state.kernel == NULL) {
+        status = create_state(&shared_state);
+        if (status != CL_SUCCESS)
+            release_state(&shared_state);
+    }
+    if (status == CL_SUCCESS)
+        status = render_image(&shared_state, config, rgba);
+    pthread_mutex_unlock(&shared_state_mutex);
+
+    if (status != CL_SUCCESS) {
+        snprintf(error, error_size, "OpenCL error %d", status);
+        free(rgba);
+        return NULL;
+    }
+    return rgba;
 }
 
 void fractal_opencl_shutdown(void)
 {
+    pthread_mutex_lock(&shared_state_mutex);
+    release_state(&shared_state);
+    pthread_mutex_unlock(&shared_state_mutex);
 }
 
 #endif

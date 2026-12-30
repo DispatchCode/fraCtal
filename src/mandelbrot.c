@@ -1,305 +1,148 @@
-#include <pthread.h>
-#include <math.h>
-#include <limits.h>
-#include <stdatomic.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-
-#include "include/complex.h"
 #include "include/mandelbrot.h"
+
+#include <limits.h>
+#include <math.h>
+#include <stdio.h>
+
+#include "include/cpu_renderer.h"
 #include "include/opencl_renderer.h"
 #include "lib/lodepng/lodepng.h"
 
-#define ROWS_PER_TASK 8
-
-typedef struct render_job {
-    const fractal_config *config;
-    uint8_t *rgba;
-    size_t iteration_limit;
-    atomic_size_t next_row;
-} render_job;
-
-static size_t pixel_offset(size_t x, size_t y, size_t width)
-{
-    return 4 * (x + y * width);
-}
-
-static uint8_t mix_channel(uint8_t start, uint8_t end, double amount)
-{
-    double value = (double)start + ((double)end - (double)start) * amount;
-    if (value < 0.0)
-        value = 0.0;
-    if (value > 255.0)
-        value = 255.0;
-    return (uint8_t)value;
-}
-
-static uint8_t clamp_channel(double value)
-{
-    if (!(value > 0.0))
-        return 0;
-    if (value >= 255.0)
-        return 255;
-    return (uint8_t)value;
-}
-
-static void *render_rows(void *opaque)
-{
-    render_job *job = opaque;
-    const fractal_config *config = job->config;
-    const double x_span = config->x_max - config->x_min;
-    const double y_span = config->y_max - config->y_min;
-    const double x_denominator = config->width > 1 ? (double)(config->width - 1) : 1.0;
-    const double y_denominator = config->height > 1 ? (double)(config->height - 1) : 1.0;
-
-    for (;;) {
-        size_t start_y = atomic_fetch_add_explicit(&job->next_row, ROWS_PER_TASK,
-                                                   memory_order_relaxed);
-        if (start_y >= config->height)
-            break;
-
-        size_t end_y = start_y + ROWS_PER_TASK;
-        if (end_y > config->height)
-            end_y = config->height;
-
-        for (size_t y = start_y; y < end_y; ++y) {
-            double point_im = config->y_max - y_span * (double)y / y_denominator;
-
-            for (size_t x = 0; x < config->width; ++x) {
-                double point_re = config->x_min + x_span * (double)x / x_denominator;
-                complex z;
-                complex c;
-
-                if (config->kind == FRACTAL_JULIA) {
-                    z.re = point_re;
-                    z.im = point_im;
-                    c.re = config->julia_re;
-                    c.im = config->julia_im;
-                } else {
-                    z.re = 0.0;
-                    z.im = 0.0;
-                    c.re = point_re;
-                    c.im = point_im;
-                }
-
-                size_t iterations = 0;
-                double magnitude_squared = 0.0;
-                while (iterations < job->iteration_limit &&
-                       magnitude_squared < config->escape_radius) {
-                    z = complex_sum(complex_mul(z, z), c);
-                    magnitude_squared = complex_abs(z);
-                    ++iterations;
-                }
-
-                size_t offset = pixel_offset(x, y, config->width);
-                if (config->color_mode == FRACTAL_COLOR_AXIS_GRADIENT) {
-                    double red = config->red_a + (config->red_b - config->red_a) *
-                                 (double)x / (double)config->width;
-                    double blue = config->blue_a + (config->blue_b - config->blue_a) *
-                                  (double)y / (double)config->height;
-                    double green = 0.0;
-                    if (iterations >= config->val_in) {
-                        double numerator = (double)iterations + (double)config->val_in;
-                        double denominator = (double)job->iteration_limit + (double)config->val_in;
-                        green = 255.0 - (numerator / denominator) *
-                                (255.0 - (double)config->val_out);
-                    }
-                    double attenuation = 1.0;
-                    if (config->attenuation) {
-                        double fraction = (double)iterations / (double)job->iteration_limit;
-                        attenuation = 1.0 - fraction * fraction;
-                    }
-                    job->rgba[offset] = clamp_channel(red * attenuation);
-                    job->rgba[offset + 1] = clamp_channel(green);
-                    job->rgba[offset + 2] = clamp_channel(blue * attenuation);
-                } else if (magnitude_squared >= config->escape_radius) {
-                    double smooth_iterations = (double)iterations;
-                    if (isfinite(magnitude_squared) && magnitude_squared > 1.0) {
-                        double log_magnitude = 0.5 * log(magnitude_squared);
-                        if (log_magnitude > 0.0) {
-                            double correction = log(log_magnitude / log(2.0)) / log(2.0);
-                            if (isfinite(correction))
-                                smooth_iterations += 1.0 - correction;
-                        }
-                    }
-                    double amount = smooth_iterations / (double)job->iteration_limit;
-                    job->rgba[offset] = mix_channel(config->color_start[0], config->color_end[0], amount);
-                    job->rgba[offset + 1] = mix_channel(config->color_start[1], config->color_end[1], amount);
-                    job->rgba[offset + 2] = mix_channel(config->color_start[2], config->color_end[2], amount);
-                } else {
-                    job->rgba[offset] = config->inside_color[0];
-                    job->rgba[offset + 1] = config->inside_color[1];
-                    job->rgba[offset + 2] = config->inside_color[2];
-                }
-                job->rgba[offset + 3] = 255;
-            }
-        }
-    }
-
-    return NULL;
-}
+/* Size of the default view, which corresponds to zoom 1. */
+#define DEFAULT_X_SPAN 3.0
+#define DEFAULT_Y_SPAN 2.0
 
 void fractal_config_defaults(fractal_config *config)
 {
-    if (config == NULL)
-        return;
+    *config = (fractal_config) {
+        .backend = FRACTAL_BACKEND_CPU,
+        .thread_count = 4,
+        .kind = FRACTAL_MANDELBROT,
+        .julia_re = -0.8,
+        .julia_im = 0.156,
+        .width = 1280,
+        .height = 720,
+        .max_iterations = 1000,
+        .escape_radius_squared = 4.0,
+        .adaptive_iterations = true,
+        .adaptive_resolution = true,
+        .color_mode = FRACTAL_COLOR_AXIS_GRADIENT,
+        .gradient = {
+            .outer = {12, 38, 180},
+            .edge = {255, 220, 48},
+            .inside = {0, 0, 0}
+        },
+        .axis = {
+            .red_left = 0.0,
+            .red_right = 255.0,
+            .blue_top = 0.0,
+            .blue_bottom = 255.0,
+            .green_from_iteration = 32,
+            .green_minimum = 0,
+            .fade_near_set = true
+        }
+    };
+    fractal_reset_view(config);
+}
 
-    config->width = 1280;
-    config->height = 720;
-    config->max_iterations = 1000;
-    config->thread_count = 4;
-    config->adaptive_iterations = 1;
-    config->adaptive_resolution = 1;
-    config->backend = FRACTAL_BACKEND_CPU;
-    config->color_mode = FRACTAL_COLOR_AXIS_GRADIENT;
-    config->kind = FRACTAL_MANDELBROT;
-    config->escape_radius = 4.0;
-    config->red_a = 0.0;
-    config->red_b = 255.0;
-    config->blue_a = 0.0;
-    config->blue_b = 255.0;
-    config->val_in = 32;
-    config->val_out = 0;
-    config->attenuation = 1;
+void fractal_reset_view(fractal_config *config)
+{
     config->x_min = -2.0;
-    config->x_max = 1.0;
+    config->x_max = config->x_min + DEFAULT_X_SPAN;
     config->y_min = -1.0;
-    config->y_max = 1.0;
-    config->julia_re = -0.8;
-    config->julia_im = 0.156;
-    config->inside_color[0] = 0;
-    config->inside_color[1] = 0;
-    config->inside_color[2] = 0;
-    config->color_start[0] = 12;
-    config->color_start[1] = 38;
-    config->color_start[2] = 180;
-    config->color_end[0] = 255;
-    config->color_end[1] = 220;
-    config->color_end[2] = 48;
+    config->y_max = config->y_min + DEFAULT_Y_SPAN;
+}
+
+/* log2 of the magnification, or 0 when the view is not zoomed in. */
+static double zoom_level(const fractal_config *config)
+{
+    double x_span = config->x_max - config->x_min;
+    double y_span = config->y_max - config->y_min;
+    if (!(x_span > 0.0) || !(y_span > 0.0))
+        return 0.0;
+
+    double zoom = fmax(DEFAULT_X_SPAN / x_span, DEFAULT_Y_SPAN / y_span);
+    return zoom > 1.0 && isfinite(zoom) ? log2(zoom) : 0.0;
 }
 
 size_t fractal_effective_iterations(const fractal_config *config)
 {
-    if (config == NULL || !config->adaptive_iterations || config->max_iterations == 0)
-        return config != NULL ? config->max_iterations : 0;
-
-    double x_span = config->x_max - config->x_min;
-    double y_span = config->y_max - config->y_min;
-    if (!(x_span > 0.0) || !(y_span > 0.0) ||
-        !isfinite(x_span) || !isfinite(y_span))
-        return config->max_iterations;
-
-    double zoom_x = 3.0 / x_span;
-    double zoom_y = 2.0 / y_span;
-    double zoom = zoom_x > zoom_y ? zoom_x : zoom_y;
-    if (!(zoom > 1.0) || !isfinite(zoom))
+    double level = config->adaptive_iterations ? zoom_level(config) : 0.0;
+    if (level == 0.0)
         return config->max_iterations;
 
     /* Add 25% of the base budget for every twofold zoom-in. */
-    double extra = (double)config->max_iterations * 0.25 * log2(zoom);
-    double result = (double)config->max_iterations + extra;
-    if (result > 1000000.0)
-        result = 1000000.0;
-    return (size_t)result;
+    double base = (double)config->max_iterations;
+    return (size_t)fmin(base + base * 0.25 * level, FRACTAL_MAX_ITERATIONS);
 }
 
-static int fractal_config_is_valid(const fractal_config *config)
+size_t fractal_resolution_scale(const fractal_config *config)
 {
-    if (config == NULL || config->width == 0 || config->height == 0 ||
-        config->max_iterations == 0 ||
-        (config->backend == FRACTAL_BACKEND_CPU && config->thread_count == 0) ||
-        !isfinite(config->x_min) || !isfinite(config->x_max) ||
-        !isfinite(config->y_min) || !isfinite(config->y_max) ||
-        config->x_min >= config->x_max || config->y_min >= config->y_max ||
-        !isfinite(config->escape_radius) || config->escape_radius <= 0.0 ||
-        (config->kind != FRACTAL_MANDELBROT && config->kind != FRACTAL_JULIA) ||
-        (config->color_mode != FRACTAL_COLOR_ITERATION_GRADIENT &&
-         config->color_mode != FRACTAL_COLOR_AXIS_GRADIENT) ||
-        (config->backend != FRACTAL_BACKEND_CPU &&
-         config->backend != FRACTAL_BACKEND_OPENCL))
-        return 0;
-
-    if (config->width > SIZE_MAX / config->height ||
-        config->width * config->height > SIZE_MAX / 4)
-        return 0;
-
-    return config->backend != FRACTAL_BACKEND_OPENCL ||
-           (config->width <= UINT_MAX && config->height <= UINT_MAX &&
-            fractal_effective_iterations(config) <= UINT_MAX);
-}
-
-int fractal_backend_available(fractal_backend backend,
-                              char *device_name, size_t device_name_size)
-{
-    if (device_name != NULL && device_name_size > 0)
-        device_name[0] = '\0';
-    switch (backend) {
-    case FRACTAL_BACKEND_CPU:
-        if (device_name != NULL && device_name_size > 0)
-            snprintf(device_name, device_name_size, "CPU");
+    if (!config->adaptive_resolution)
         return 1;
-    case FRACTAL_BACKEND_OPENCL:
-        return fractal_opencl_available(device_name, device_name_size);
-    }
-    return 0;
+
+    size_t largest_side = config->width > config->height ? config->width : config->height;
+    size_t largest_scale = FRACTAL_MAX_DIMENSION / largest_side;
+    size_t scale = 1 + (size_t)(zoom_level(config) / 4.0);
+    if (scale > 4)
+        scale = 4;
+    if (scale > largest_scale)
+        scale = largest_scale;
+    return scale > 0 ? scale : 1;
 }
 
-int fractal_render(const fractal_config *config, uint8_t **rgba_out)
+/* Returns NULL when the configuration can be rendered. */
+static const char *find_config_error(const fractal_config *config)
 {
-    if (rgba_out == NULL)
-        return -1;
-    *rgba_out = NULL;
-
-    if (!fractal_config_is_valid(config))
-        return -1;
-
-    if (config->backend == FRACTAL_BACKEND_OPENCL)
-        return fractal_opencl_render(config, rgba_out, NULL, 0);
-
-    uint8_t *rgba = calloc(config->width * config->height, 4);
-    if (rgba == NULL)
-        return -1;
-
-    render_job job = {
-        .config = config,
-        .rgba = rgba,
-        .iteration_limit = fractal_effective_iterations(config)
-    };
-    atomic_init(&job.next_row, 0);
-
-    size_t worker_count = config->thread_count;
-    if (worker_count > config->height)
-        worker_count = config->height;
-
-    pthread_t *threads = calloc(worker_count, sizeof(*threads));
-    if (threads == NULL) {
-        free(rgba);
-        return -1;
-    }
-
-    size_t created = 0;
-    for (size_t i = 0; i < worker_count; ++i) {
-        if (pthread_create(&threads[created], NULL, render_rows, &job) == 0) {
-            ++created;
-        } else {
-            render_rows(&job);
-            break;
-        }
-    }
-
-    for (size_t i = 0; i < created; ++i)
-        pthread_join(threads[i], NULL);
-
-    free(threads);
-    *rgba_out = rgba;
-    return 0;
+    if (config->width == 0 || config->height == 0)
+        return "Width and height must be positive";
+    if (config->width > SIZE_MAX / 4 / config->height)
+        return "Image too large";
+    if (config->max_iterations == 0)
+        return "Iterations must be positive";
+    if (!isfinite(config->x_min) || !isfinite(config->x_max) ||
+        config->x_min >= config->x_max)
+        return "Left must be smaller than right";
+    if (!isfinite(config->y_min) || !isfinite(config->y_max) ||
+        config->y_min >= config->y_max)
+        return "Bottom must be smaller than top";
+    if (!isfinite(config->escape_radius_squared) || config->escape_radius_squared <= 0.0)
+        return "Escape radius must be positive";
+    if (config->backend == FRACTAL_BACKEND_CPU && config->thread_count == 0)
+        return "At least one CPU thread is needed";
+    if (config->backend == FRACTAL_BACKEND_OPENCL &&
+        (config->width > UINT_MAX || config->height > UINT_MAX ||
+         fractal_effective_iterations(config) > UINT_MAX))
+        return "Image size or iterations too large for the GPU";
+    return NULL;
 }
 
-unsigned fractal_save_png(const char *filename, const uint8_t *rgba,
-                          size_t width, size_t height)
+bool fractal_backend_available(fractal_backend backend,
+                               char *description, size_t description_size)
 {
-    if (filename == NULL || rgba == NULL || width == 0 || height == 0)
-        return 84;
-    return lodepng_encode32_file(filename, rgba, width, height);
+    if (backend == FRACTAL_BACKEND_OPENCL)
+        return fractal_opencl_available(description, description_size);
+    snprintf(description, description_size, "CPU");
+    return true;
+}
+
+uint8_t *fractal_render(const fractal_config *config,
+                        char *error, size_t error_size)
+{
+    const char *config_error = find_config_error(config);
+    if (config_error != NULL) {
+        snprintf(error, error_size, "%s", config_error);
+        return NULL;
+    }
+    return config->backend == FRACTAL_BACKEND_OPENCL
+               ? fractal_opencl_render(config, error, error_size)
+               : fractal_cpu_render(config, error, error_size);
+}
+
+const char *fractal_save_png(const char *filename, const uint8_t *rgba,
+                             size_t width, size_t height)
+{
+    unsigned error = lodepng_encode32_file(filename, rgba,
+                                           (unsigned)width, (unsigned)height);
+    return error == 0 ? NULL : lodepng_error_text(error);
 }
